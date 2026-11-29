@@ -1,6 +1,3 @@
-# Kiro CLI pre block. Keep at the top of this file.
-[[ -f "${HOME}/Library/Application Support/kiro-cli/shell/zshrc.pre.zsh" ]] && builtin source "${HOME}/Library/Application Support/kiro-cli/shell/zshrc.pre.zsh"
-
 # If you come from bash you might have to change your $PATH.
 # export PATH=$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH
 
@@ -125,6 +122,46 @@ alias dmr="docker rmi"
 # clean python related cache files
 pyclean () {
     find . -type f -name '*.py[co]' -delete -o -type d -name __pycache__ -delete
+}
+
+# list fixable HIGH/CRITICAL vulns from a trivy json report
+# usage: trivyhc <report.json> [SEVERITIES, default HIGH,CRITICAL]
+trivyhc () {
+    if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then
+        cat <<'EOF'
+Usage: trivyhc <report.json> [SEVERITIES]
+
+List fixable vulnerabilities from a Trivy JSON report (trivy ... -f json).
+
+Arguments:
+  report.json   Trivy report to read
+  SEVERITIES    Comma-separated filter (default: HIGH,CRITICAL)
+                One of: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+
+Output (tab-separated, sorted):
+  SEVERITY  CLASS  PACKAGE  INSTALLED  FIXED  VULN_ID
+
+Only vulnerabilities with a fixed version are shown.
+
+Examples:
+  trivyhc cves.json
+  trivyhc cves.json CRITICAL
+  trivyhc cves.json HIGH,MEDIUM | rg pillow
+EOF
+        [[ $# -eq 0 ]] && return 1 || return 0
+    fi
+    [[ -r "$1" ]] || { echo "trivyhc: cannot read '$1'" >&2; return 1; }
+    local sev="${2:-HIGH,CRITICAL}"
+    local out
+    out=$(fx "$1" 'x => ["SEVERITY\tCLASS\tPACKAGE\tINSTALLED\tFIXED\tVULN_ID"].concat(
+        x.Results.flatMap(r => (r.Vulnerabilities||[])
+        .filter(v => "'"$sev"'".split(",").includes(v.Severity) && v.FixedVersion)
+        .map(v => `${v.Severity}\t${r.Class}\t${v.PkgName}\t${v.InstalledVersion}\t${v.FixedVersion}\t${v.VulnerabilityID}`)).sort()).join("\n")') || return 1
+    if [[ -t 1 ]]; then
+        print -r -- "$out" | column -t -s $'\t'
+    else
+        print -r -- "$out"
+    fi
 }
 
 export PYTHONPYCACHEPREFIX="${HOME}/.cache/Python"
@@ -267,12 +304,24 @@ fgdiff() {
         --bind "ctrl-d:execute(git diff --color=always {} | less -R)"
 }
 
+unalias z 2> /dev/null
+z() {
+  local dir=$(
+    _z 2>&1 |
+    fzf --height 40% --layout reverse --info inline \
+        --nth 2.. --tac --no-sort --query "$*" \
+        --accept-nth 2..
+  ) && cd "$dir"
+}
+
 autoload -U +X bashcompinit && bashcompinit
 complete -o nospace -C /opt/homebrew/bin/terraform terraform
 eval "$(uv generate-shell-completion zsh)"
 eval "$(uvx --generate-shell-completion zsh)"
 
 
-# Kiro CLI post block. Keep at the bottom of this file.
-[[ -f "${HOME}/Library/Application Support/kiro-cli/shell/zshrc.post.zsh" ]] && builtin source "${HOME}/Library/Application Support/kiro-cli/shell/zshrc.post.zsh"
 . /opt/homebrew/etc/profile.d/z.sh
+
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
+[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
