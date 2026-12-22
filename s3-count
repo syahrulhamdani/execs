@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+#
+# s3-count-by-day - count S3 objects per day, filtered by prefix / suffix / pattern
+#
+set -eu
+
+PROG=$(basename "$0")
+
+usage() {
+  cat <<EOF
+$PROG - count S3 objects per day / hour / minute (by last-modified time), with optional filters
+
+USAGE
+  $PROG -b <bucket> [-p <prefix>] [options]
+  $PROG s3://<bucket>/<prefix> [options]
+
+REQUIRED
+  -b, --bucket <name>      Bucket name. (Or pass an s3://bucket/prefix URI
+                           as the first argument instead of -b / -p.)
+
+FILTERS (all optional, combined with AND)
+  -p, --prefix <prefix>    Only keys starting with this prefix.
+                           Applied by S3 itself, so it is the fastest way to
+                           narrow the search. Always use the longest prefix
+                           you can.
+      --suffix <text>      Only keys ending with <text>        (e.g. .json)
+      --contains <text>    Only keys containing <text>         (e.g. error)
+      --regex <regex>      Only keys matching this extended regex
+                                                               (e.g. 'part-[0-9]+')
+      --from <when>        Only objects modified at/after this moment.
+      --to <when>          Only objects modified at/before this moment.
+                           <when> can be:
+                             2026-11-22              a whole day (from = 00:00:00,
+                                                     to = 23:59:59)
+                             "2026-11-22 09:30"      date + time (HH:MM or HH:MM:SS)
+                             09:30                   that time, today
+                             today / "today 09:30"   today / today at a time
+                           A --to given as HH:MM includes that whole minute.
+                           Quote values that contain a space.
+      --last <N><unit>     Only objects from the last N minutes/hours/days,
+                           counted back from now: 5m, 90m, 2h, 1d.
+                           Can't be combined with --from/--to.
+                           If --by isn't given it is chosen to fit the window:
+                           up to 1h -> minute, up to 48h -> hour, else day.
+
+                           With no --from/--to/--last, grouping by hour,
+                           minute or <N>m defaults to TODAY only (a per-minute
+                           list of all history would be huge). With --by day
+                           and no time filter, all days are shown.
+
+CONTENT SEARCH (streams the FULL content of every matching object)
+      --grep <text>        Count how often this plain text appears INSIDE each
+                           matching object, and show COUNT + OBJECT (biggest
+                           first) instead of the per-day table.
+      --grep-regex <re>    Same, but <re> is an extended regex (grep -E).
+      --min-count <n>      Only show objects with MORE THAN <n> occurrences.
+                           Default: 0 (objects with at least one).
+      --jobs <n>           Objects processed in parallel. Default: 8.
+                           (.gz objects are decompressed automatically.)
+                           With --list, only the s3:// URIs that pass the
+                           threshold are printed, most occurrences first.
+
+OPTIONS
+      --by <unit>          How to group the counts. Default: day
+                             day      one row per day
+                             hour     one row per hour
+                             minute   one row per minute
+                             <N>m     every N minutes (5m, 10m, 15m, 30m);
+                                      N must divide 60 evenly
+                           Only periods that contain at least one matching
+                           object are shown.
+      --size               Also show the total size per row.
+      --utc                Group in UTC. Default: your machine's local
+                           timezone.
+      --list               No table. Instead print the s3:// URI of every
+                           matching object, one per line, on stdout so you can
+                           pipe it into other commands (see EXAMPLES). Notes
+                           and -v output still go to stderr.
+  -v, --verbose            Show the settings used, the exact aws command, how
+                           many objects were scanned/matched and the elapsed
+                           time (all on stderr, so the table stays clean).
+  -vv                      Also print every matching object (time, size, key)
+                           on stderr, before the summary table.
+  -r, --region <region>    AWS region (default: your configured region).
+  -P, --profile <name>     AWS CLI profile to use.
+  -h, --help               Show this help and exit.
+
+OUTPUT
+  DAY         OBJECTS            (--by hour:   2026-11-21 14:00    --by minute: 2026-11-21 14:05)
+  2026-11-20      120
+  2026-11-21      134
+  TOTAL           254
+
+EXAMPLES
+  # All .json objects under logs/2026/11/, per day
+  $PROG -b my-bucket -p logs/2026/11/ --suffix .json
+
+  # Same, using an S3 URI
+  $PROG s3://my-bucket/logs/2026/11/ --suffix .json
+
+  # Keys containing "error", only 15-21 Nov, with sizes
+  $PROG -b my-bucket -p logs/ --contains error --from 2026-11-15 --to 2026-11-21 --size
+
+  # Today only: one row per minute / per hour / every 5 minutes
+  # (--from/--to can be left out; hour/minute grouping defaults to today)
+  $PROG -b my-bucket -p logs/ --suffix .json --by minute
+  $PROG -b my-bucket -p logs/ --by hour
+  $PROG -b my-bucket -p logs/ --by 5m
+
+  # The last 5 minutes / last 2 hours (grouping is chosen to fit)
+  $PROG -b my-bucket -p logs/ --last 5m
+  $PROG -b my-bucket -p logs/ --last 2h --by 15m
+
+  # Between two moments: today 09:00-11:59, or across midnight
+  $PROG -b my-bucket -p logs/ --from 09:00 --to 11:59 --by hour
+  $PROG -b my-bucket -p logs/ --from "2026-11-21 22:00" --to "2026-11-22 03:00" --by hour
+
+  # A specific day, or today written out explicitly
+  $PROG -b my-bucket -p logs/ --from 2026-11-22 --to 2026-11-22 --by hour
+  $PROG -b my-bucket -p logs/ --from today --to today --by hour
+
+  # Which .xml files from the last hour contain "ERROR" more than 10 times?
+  $PROG s3://my-bucket/landing/ --suffix .xml --last 1h --grep ERROR --min-count 10
+  # ...same, but print just the s3:// URIs so you can pipe them on
+  $PROG s3://my-bucket/landing/ --suffix .xml --last 1h --grep ERROR --min-count 10 --list
+  # Regex instead of plain text, 16 downloads at a time
+  $PROG s3://my-bucket/landing/ --last 30m --grep-regex 'status=(5[0-9][0-9])' --jobs 16
+
+  # Count how often "ERROR" appears inside the matching files (streams each
+  # file with 'aws s3 cp ... -'; this downloads the full content of every match)
+  $PROG s3://my-bucket/logs/ --suffix .xml --last 1h --list \\
+    | while IFS= read -r uri; do aws s3 cp "\$uri" - ; echo; done \\
+    | grep -oF 'ERROR' | wc -l
+
+  # See what the script is doing (-v), or list the matched objects too (-vv)
+  $PROG -b my-bucket -p logs/ --last 5m -v
+  $PROG -b my-bucket -p logs/ --last 5m -vv
+
+  # Regex on the key, days in UTC, specific profile and region
+  $PROG -b my-bucket -p exports/ --regex 'part-[0-9]+\.parquet\$' --utc -P prod -r ap-southeast-3
+
+NOTES
+  - Times are each object's LastModified (upload) time, not any date written
+    inside the key name. --last counts back from this machine's clock.
+  - The whole prefix is listed (1,000 keys per request), so very large
+    prefixes can be slow. For millions of objects use S3 Inventory + Athena.
+  - Requires AWS CLI (v1 or v2) with s3:ListBucket permission on the bucket.
+  - Works on Linux and macOS (no jq needed).
+EOF
+}
+
+die() { echo "Error: $*" >&2; echo "Try '$PROG --help' for usage." >&2; exit 1; }
+
+# ---------- defaults ----------
+BUCKET=""
+PREFIX=""
+SUFFIX=""
+CONTAINS=""
+REGEX=""
+FROM=""
+TO=""
+SHOW_SIZE=0
+BY="day"
+BY_SET=false
+STEP=1
+LIST=false
+GREP=""
+GREP_KIND=""
+MIN_COUNT=""
+JOBS=8
+LAST=""
+VERBOSE=0
+UTC=false
+REGION=""
+PROFILE=""
+
+# ---------- parse args ----------
+[ $# -eq 0 ] && { usage; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)    usage; exit 0 ;;
+    -b|--bucket)  [ $# -ge 2 ] || die "$1 needs a value"; BUCKET="$2"; shift 2 ;;
+    -p|--prefix)  [ $# -ge 2 ] || die "$1 needs a value"; PREFIX="$2"; shift 2 ;;
+    --suffix)     [ $# -ge 2 ] || die "$1 needs a value"; SUFFIX="$2"; shift 2 ;;
+    --contains)   [ $# -ge 2 ] || die "$1 needs a value"; CONTAINS="$2"; shift 2 ;;
+    --regex)      [ $# -ge 2 ] || die "$1 needs a value"; REGEX="$2"; shift 2 ;;
+    --from)       [ $# -ge 2 ] || die "$1 needs a value"; FROM="$2"; shift 2 ;;
+    --to)         [ $# -ge 2 ] || die "$1 needs a value"; TO="$2"; shift 2 ;;
+    --by)         [ $# -ge 2 ] || die "$1 needs a value"; BY="$2"; BY_SET=true; shift 2 ;;
+    --last)       [ $# -ge 2 ] || die "$1 needs a value"; LAST="$2"; shift 2 ;;
+    --list)       LIST=true; shift ;;
+    --grep)       [ $# -ge 2 ] || die "$1 needs a value"; GREP="$2"; GREP_KIND="fixed"; shift 2 ;;
+    --grep-regex) [ $# -ge 2 ] || die "$1 needs a value"; GREP="$2"; GREP_KIND="regex"; shift 2 ;;
+    --min-count)  [ $# -ge 2 ] || die "$1 needs a value"; MIN_COUNT="$2"; shift 2 ;;
+    --jobs)       [ $# -ge 2 ] || die "$1 needs a value"; JOBS="$2"; shift 2 ;;
+    -v|--verbose) VERBOSE=$(( VERBOSE + 1 )); shift ;;
+    -vv)          VERBOSE=2; shift ;;
+    --size)       SHOW_SIZE=1; shift ;;
+    --utc)        UTC=true; shift ;;
+    -r|--region)  [ $# -ge 2 ] || die "$1 needs a value"; REGION="$2"; shift 2 ;;
+    -P|--profile) [ $# -ge 2 ] || die "$1 needs a value"; PROFILE="$2"; shift 2 ;;
+    s3://*)
+      URI="${1#s3://}"
+      BUCKET="${URI%%/*}"
+      case "$URI" in
+        */*) PREFIX="${URI#*/}" ;;
+        *)   PREFIX="" ;;
+      esac
+      shift ;;
+    *) die "Unknown option: $1" ;;
+  esac
+done
+
+# ---------- validate ----------
+command -v aws >/dev/null 2>&1 || die "AWS CLI ('aws') not found in PATH."
+[ -n "$BUCKET" ] || die "Missing bucket. Use -b <bucket> or an s3://bucket/prefix URI."
+
+if [ -n "$MIN_COUNT" ] && [ -z "$GREP" ]; then die "--min-count needs --grep or --grep-regex."; fi
+if [ -n "$MIN_COUNT" ] && [[ ! "$MIN_COUNT" =~ ^[0-9]+$ ]]; then die "--min-count must be a whole number."; fi
+if [[ ! "$JOBS" =~ ^[0-9]+$ ]] || [ "$JOBS" -lt 1 ]; then die "--jobs must be a whole number, 1 or more."; fi
+if [ -n "$GREP" ] && [ -z "$MIN_COUNT" ]; then MIN_COUNT=0; fi
+
+# "today" must follow the same timezone that is used for grouping
+if $UTC; then export TZ=UTC; fi
+TODAY=$(date +%Y-%m-%d)
+DATE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+DATETIME_RE='^([0-9]{4}-[0-9]{2}-[0-9]{2})[ T]([0-9]{2}:[0-9]{2}(:[0-9]{2})?)$'
+TIME_RE='^[0-9]{2}:[0-9]{2}(:[0-9]{2})?$'
+
+# epoch seconds -> "YYYY-MM-DD HH:MM:SS" (in the timezone chosen above)
+fmt_epoch() {
+  if date --version >/dev/null 2>&1; then
+    date -d "@$1" '+%Y-%m-%d %H:%M:%S'      # GNU date (Linux)
+  else
+    date -r "$1" '+%Y-%m-%d %H:%M:%S'       # BSD date (macOS)
+  fi
+}
+
+# Normalise a --from/--to value to "YYYY-MM-DD HH:MM:SS" and put it in NORM_TS.
+#   $1 = option name (for errors)   $2 = value   $3 = from | to
+norm_ts() {
+  local flag="$1" v="$2" edge="$3" d="" t=""
+  case "$v" in
+    today)     v="$TODAY" ;;
+    "today "*) v="$TODAY ${v#today }" ;;
+  esac
+  if [[ "$v" =~ $DATE_RE ]]; then
+    d="$v"
+  elif [[ "$v" =~ $DATETIME_RE ]]; then
+    d="${BASH_REMATCH[1]}"; t="${BASH_REMATCH[2]}"
+  elif [[ "$v" =~ $TIME_RE ]]; then
+    d="$TODAY"; t="$v"
+  else
+    die "$flag: use YYYY-MM-DD, \"YYYY-MM-DD HH:MM[:SS]\", HH:MM[:SS] (today) or 'today'."
+  fi
+  if [ -z "$t" ]; then
+    if [ "$edge" = "from" ]; then t="00:00:00"; else t="23:59:59"; fi
+  elif [ "${#t}" -eq 5 ]; then
+    if [ "$edge" = "from" ]; then t="${t}:00"; else t="${t}:59"; fi
+  fi
+  { [ $((10#${t:0:2})) -le 23 ] && [ $((10#${t:3:2})) -le 59 ] && [ $((10#${t:6:2})) -le 59 ]; } \
+    || die "$flag: invalid time in '$2'."
+  NORM_TS="$d $t"
+}
+
+# --last <N><unit>
+LAST_SECS=0
+if [ -n "$LAST" ]; then
+  [[ "$LAST" =~ ^([0-9]+)([mhd])$ ]] || die "Invalid --last '$LAST'. Use e.g. 5m, 90m, 2h, 1d."
+  LAST_N="${BASH_REMATCH[1]}"
+  case "${BASH_REMATCH[2]}" in
+    m) LAST_SECS=$(( LAST_N * 60 )) ;;
+    h) LAST_SECS=$(( LAST_N * 3600 )) ;;
+    d) LAST_SECS=$(( LAST_N * 86400 )) ;;
+  esac
+  [ "$LAST_SECS" -gt 0 ] || die "--last must be greater than zero."
+  if [ -n "$FROM" ] || [ -n "$TO" ]; then die "--last can't be combined with --from/--to."; fi
+  if ! $BY_SET; then      # pick a grouping that fits the window
+    if   [ "$LAST_SECS" -le 3600 ];   then BY="minute"
+    elif [ "$LAST_SECS" -le 172800 ]; then BY="hour"
+    else                                   BY="day"
+    fi
+  fi
+fi
+
+case "$BY" in
+  day|hour) ;;
+  minute)   BY="minute"; STEP=1 ;;
+  *m)
+    STEP="${BY%m}"
+    [[ "$STEP" =~ ^[0-9]+$ ]] || die "Invalid --by '$BY'. Use day, hour, minute or <N>m (e.g. 5m)."
+    { [ "$STEP" -ge 1 ] && [ "$STEP" -le 60 ] && [ $(( 60 % STEP )) -eq 0 ]; } \
+      || die "--by <N>m: N must divide 60 evenly (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60)."
+    BY="minute" ;;
+  *) die "Invalid --by '$BY'. Use day, hour, minute or <N>m (e.g. 5m)." ;;
+esac
+
+# --last: the window ends now
+if [ -n "$LAST" ]; then
+  NOW_EPOCH=$(date +%s)
+  FROM=$(fmt_epoch $(( NOW_EPOCH - LAST_SECS )))
+  TO=$(fmt_epoch "$NOW_EPOCH")
+fi
+
+# hour/minute grouping with no time filter given -> today only
+DEFAULTED_TODAY=false
+if [ "$BY" != "day" ] && [ -z "$FROM" ] && [ -z "$TO" ]; then
+  FROM="$TODAY"; TO="$TODAY"; DEFAULTED_TODAY=true
+fi
+
+# turn everything into full "YYYY-MM-DD HH:MM:SS" bounds
+if [ -n "$FROM" ]; then norm_ts "--from" "$FROM" from; FROM="$NORM_TS"; fi
+if [ -n "$TO" ];   then norm_ts "--to"   "$TO"   to;   TO="$NORM_TS"; fi
+if [ -n "$FROM" ] && [ -n "$TO" ] && [[ "$FROM" > "$TO" ]]; then
+  die "--from ($FROM) is later than --to ($TO)."
+fi
+
+# ---------- common aws args ----------
+AWS_ARGS=()
+[ -n "$REGION" ]  && AWS_ARGS+=(--region "$REGION")
+[ -n "$PROFILE" ] && AWS_ARGS+=(--profile "$PROFILE")
+
+# filters go to awk through the environment so special characters are safe
+export F_SUFFIX="$SUFFIX" F_CONTAINS="$CONTAINS" F_REGEX="$REGEX"
+export F_FROM="$FROM" F_TO="$TO" F_SIZE="$SHOW_SIZE" F_BY="$BY" F_STEP="$STEP" F_VERBOSE="$VERBOSE" F_BUCKET="$BUCKET"
+if $LIST || [ -n "$GREP" ]; then export F_LIST=1; else export F_LIST=0; fi
+
+# settings for the content search (its workers run in separate shells)
+export G_PATTERN="$GREP" G_MIN="${MIN_COUNT:-0}"
+if $LIST; then export G_ULIST=1; else export G_ULIST=0; fi
+if [ "$GREP_KIND" = "regex" ]; then export G_FLAG="-E"; else export G_FLAG="-F"; fi
+if [ -n "$PROFILE" ]; then export AWS_PROFILE="$PROFILE"; fi
+if [ -n "$REGION" ];  then export AWS_DEFAULT_REGION="$REGION"; fi
+
+ERR=$(mktemp)
+trap 'rm -f "$ERR"' EXIT
+
+if $UTC; then TZ_DESC="UTC"; else TZ_DESC="local time"; fi
+
+if [ "$VERBOSE" -ge 1 ]; then
+  if [ "$BY" = "minute" ]; then GROUP_DESC="minute (every ${STEP}m)"; else GROUP_DESC="$BY"; fi
+  CMD_DESC="aws s3 ls"
+  for a in ${AWS_ARGS[@]+"${AWS_ARGS[@]}"} "s3://${BUCKET}/${PREFIX}" --recursive; do
+    CMD_DESC="$CMD_DESC $(printf '%q' "$a")"
+  done
+  {
+    echo "Settings:"
+    echo "  location   : s3://${BUCKET}/${PREFIX}"
+    echo "  suffix     : ${SUFFIX:-(none)}"
+    echo "  contains   : ${CONTAINS:-(none)}"
+    echo "  regex      : ${REGEX:-(none)}"
+    if [ -n "$GREP" ]; then
+      echo "  grep       : ${GREP_KIND} '${GREP}', more than ${MIN_COUNT} per object, ${JOBS} in parallel"
+    fi
+    echo "  time range : ${FROM:-(start)} -> ${TO:-(latest)}  [${TZ_DESC}]"
+    echo "  group by   : ${GROUP_DESC}"
+    echo "  command    : ${CMD_DESC}"
+    echo "Scanning ..."
+  } >&2
+else
+  echo "Scanning s3://${BUCKET}/${PREFIX} ..." >&2
+  if [ -n "$FROM" ] || [ -n "$TO" ]; then
+    echo "Time range: ${FROM:-(start)} -> ${TO:-(latest)}  [${TZ_DESC}]" >&2
+  fi
+fi
+if $DEFAULTED_TODAY; then
+  echo "No --from/--to/--last given: showing today only (${TODAY}). Use --from/--to or --last for other ranges." >&2
+fi
+if [ -n "$GREP" ] && [ -z "$FROM" ] && [ -z "$TO" ]; then
+  echo "Note: no time range given, so EVERY matching object under the prefix will be downloaded and searched. Use --last/--from/--to to limit it." >&2
+fi
+
+# ---------- content search helpers (only used with --grep / --grep-regex) ----------
+# WORKER runs once per object (in parallel, via xargs) and prints "<count> <uri>" or "FAIL <uri>".
+# .gz objects are decompressed; grep -a treats binary data as text; -o counts every occurrence.
+WORKER='
+set -o pipefail
+uri="$1"
+if [[ "$uri" == *.gz ]]; then dec=(gunzip -c); else dec=(cat); fi
+n=$(aws s3 cp "$uri" - 2>/dev/null | "${dec[@]}" | { grep -a -o $G_FLAG -e "$G_PATTERN" || true; } | wc -l) \
+  || { echo "FAIL $uri"; exit 0; }
+echo "$((n)) $uri"
+'
+
+# AGG collects the per-object results, keeps those above the threshold and prints them biggest first.
+AGG='
+BEGIN { min = ENVIRON["G_MIN"] + 0; ulist = (ENVIRON["G_ULIST"] == "1"); verbose = ENVIRON["F_VERBOSE"] + 0 }
+{
+  checked++
+  if (verbose >= 1 && checked % 100 == 0) printf "  checked %d objects...\n", checked > "/dev/stderr"
+  line = $0
+  if ($1 == "FAIL") { sub(/^FAIL /, "", line); fails++; printf "  could not read: %s\n", line > "/dev/stderr"; next }
+  n = $1 + 0
+  sub(/^[0-9]+ /, "", line)
+  if (n > min) {
+    hits++; occ += n
+    rows[hits] = ulist ? (n " " line) : sprintf("%8d  %s", n, line)
+  }
+}
+END {
+  if (checked == 0) exit 0
+  if (fails) printf "%d object(s) could not be read.\n", fails > "/dev/stderr"
+  if (hits == 0) { printf "No objects with more than %d occurrences (checked %d).\n", min, checked > "/dev/stderr"; exit 0 }
+  if (ulist) cmd = "sort -k1,1nr | cut -d\" \" -f2-"
+  else { printf "%8s  %s\n", "COUNT", "OBJECT"; fflush(); cmd = "sort -k1,1nr" }
+  for (i = 1; i <= hits; i++) print rows[i] | cmd
+  close(cmd)
+  if (!ulist) printf "TOTAL %d occurrences in %d of %d objects (more than %d each)\n", occ, hits, checked, min
+  else if (verbose >= 1) printf "%d of %d objects have more than %d occurrences (%d in total).\n", hits, checked, min, occ > "/dev/stderr"
+}
+'
+
+# ---------- list + count ----------
+# 'aws s3 ls --recursive' prints:  <date> <time> <size> <key>
+set +e   # we inspect the exit codes ourselves below
+aws s3 ls ${AWS_ARGS[@]+"${AWS_ARGS[@]}"} "s3://${BUCKET}/${PREFIX}" --recursive 2>"$ERR" \
+| awk '
+  function human(b,   u, i) {
+    split("B KB MB GB TB PB", u, " ")
+    i = 1
+    while (b >= 1024 && i < 6) { b /= 1024; i++ }
+    return (i == 1) ? sprintf("%d B", b) : sprintf("%.1f %s", b, u[i])
+  }
+  BEGIN {
+    suffix = ENVIRON["F_SUFFIX"]; contains = ENVIRON["F_CONTAINS"]; rx = ENVIRON["F_REGEX"]
+    from = ENVIRON["F_FROM"]; to = ENVIRON["F_TO"]; showsize = (ENVIRON["F_SIZE"] == "1")
+    by = ENVIRON["F_BY"]; step = ENVIRON["F_STEP"] + 0; verbose = ENVIRON["F_VERBOSE"] + 0
+    listmode = (ENVIRON["F_LIST"] == "1"); bucket = ENVIRON["F_BUCKET"]
+    label = (by == "day") ? "DAY" : (by == "hour") ? "HOUR" : "MINUTE"
+    sl = length(suffix)
+  }
+  $1 !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ { next }
+  {
+    scanned++
+    day = $1; size = $3
+    key = $0
+    sub(/^[^ ]+ +[^ ]+ +[^ ]+ /, "", key)      # strip date, time, size -> key (may contain spaces)
+
+    ts = day " " $2                              # "YYYY-MM-DD HH:MM:SS"
+    if (from != "" && ts < from) next
+    if (to   != "" && ts > to)   next
+    if (suffix != "" && (length(key) < sl || substr(key, length(key) - sl + 1) != suffix)) next
+    if (contains != "" && index(key, contains) == 0) next
+    if (rx != "" && key !~ rx) next
+
+    # time bucket: $2 is HH:MM:SS
+    if (by == "day")       k = day
+    else if (by == "hour") k = day " " substr($2, 1, 2) ":00"
+    else {
+      m = int((substr($2, 4, 2) + 0) / step) * step
+      k = sprintf("%s %s:%02d", day, substr($2, 1, 2), m)
+    }
+
+    if (verbose >= 2) printf "  match: %s %s %10d  %s\n", day, $2, size, key > "/dev/stderr"
+    if (listmode) { printf "s3://%s/%s\n", bucket, key; fflush() }
+    c[k]++; b[k] += size; tc++; tb += size
+  }
+  END {
+    if (verbose >= 1) printf "Scanned %d objects, %d matched.\n", scanned, tc > "/dev/stderr"
+    if (tc == 0) exit 3                     # no matches: the shell prints the message
+    if (listmode) exit 0                    # URIs were already printed, no table
+    if (showsize) printf "%-16s  %10s  %10s\n", label, "OBJECTS", "SIZE"
+    else          printf "%-16s  %10s\n", label, "OBJECTS"
+    fflush()
+    cmd = "sort"
+    for (d in c) {
+      if (showsize) printf "%-16s  %10d  %10s\n", d, c[d], human(b[d]) | cmd
+      else          printf "%-16s  %10d\n", d, c[d] | cmd
+    }
+    close(cmd)
+    if (showsize) printf "%-16s  %10d  %10s\n", "TOTAL", tc, human(tb)
+    else          printf "%-16s  %10d\n", "TOTAL", tc
+  }' \
+| {
+    if [ -n "$GREP" ]; then
+      tr '\n' '\0' \
+      | xargs -0 -P "$JOBS" -I__URI__ bash -c "$WORKER" _ __URI__ \
+      | awk "$AGG"
+    else
+      cat
+    fi
+  }
+RC=("${PIPESTATUS[@]}")
+set -e
+
+# 'aws s3 ls' exits 1 when nothing is found (no message); anything else with an error message is real
+if [ "${RC[0]}" -ne 0 ] && [ -s "$ERR" ]; then
+  cat "$ERR" >&2
+  exit "${RC[0]}"
+fi
+
+if [ "${RC[1]}" -eq 3 ]; then
+  echo "No matching objects." >&2
+fi
+
+if [ "$VERBOSE" -ge 1 ]; then
+  echo "Done in ${SECONDS}s." >&2
+fi
+ 
