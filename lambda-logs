@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+#
+# lambda-logs - search AWS Lambda CloudWatch logs for a pattern
+#
+set -euo pipefail
+
+PROG=$(basename "$0")
+
+usage() {
+  cat <<EOF
+$PROG - search AWS Lambda logs (CloudWatch Logs) for a pattern
+
+USAGE
+  $PROG -f <function> -p <pattern> [options]
+  $PROG --prefix <name-prefix> -p <pattern> [options]
+
+REQUIRED
+  -p, --pattern <text>     Text to search for in the log message.
+                           By default it is matched as an exact phrase.
+  -f, --function <name>    Lambda function name. Repeat for multiple functions:
+                             -f fn-a -f fn-b
+      --prefix <prefix>    Search ALL functions whose name starts with <prefix>
+                           (e.g. "myapp-"). Can be combined with -f.
+
+OPTIONS
+  -s, --since <duration>   How far back to search. Default: 1h
+                           Format: <number><unit>, unit = m (minutes),
+                           h (hours), d (days). Examples: 30m, 2h, 1d
+  -n, --limit <number>     Max number of log events to print per function.
+  -r, --region <region>    AWS region (default: your configured region).
+  -P, --profile <name>     AWS CLI profile to use.
+      --raw                Treat the pattern as a raw CloudWatch filter
+                           pattern instead of an exact phrase. Use this for
+                           OR / exclude / JSON syntax (see below).
+      --no-meta            Hide the log group and log stream columns and
+                           print only: time + message.
+  -h, --help               Show this help and exit.
+
+OUTPUT FORMAT
+  <time>  <log-group>  <log-stream>  <message>
+  e.g.  2026-11-01 19:42:10  /aws/lambda/my-function  2026/11/01/[\$LATEST]abc123  Created batch ...
+
+EXAMPLES
+  # Exact phrase in one function, last hour
+  $PROG -f my-function -p "timeout error"
+
+  # Last 2 days, max 50 events
+  $PROG -f my-function -p "connection reset" -s 2d -n 50
+
+  # Several functions at once
+  $PROG -f fn-a -f fn-b -p "ERROR" -s 30m
+
+  # Every function starting with "myapp-", in another region/profile
+  $PROG --prefix myapp- -p "timeout" -r ap-southeast-3 -P prod
+
+  # Raw filter patterns (use with --raw)
+  $PROG -f my-function --raw -p '?ERROR ?WARN'                    # ERROR or WARN
+  $PROG -f my-function --raw -p 'ERROR -healthcheck'              # ERROR, not healthcheck
+  $PROG -f my-function --raw -p '{ \$.level = "ERROR" }'          # JSON logs
+
+NOTES
+  - Time is shown in your local timezone when 'jq' is installed;
+    otherwise raw epoch milliseconds are printed (tab-separated columns).
+  - Requires AWS CLI (v1 or v2) with permission logs:FilterLogEvents
+    (and logs:DescribeLogGroups when using --prefix).
+  - Works on both Linux and macOS.
+EOF
+}
+
+die() { echo "Error: $*" >&2; echo "Try '$PROG --help' for usage." >&2; exit 1; }
+
+# ---------- defaults ----------
+PATTERN=""
+SINCE="1h"
+LIMIT=""
+REGION=""
+PROFILE=""
+RAW=false
+NO_META=false
+PREFIX=""
+FUNCTIONS=()
+
+# ---------- parse args ----------
+[ $# -eq 0 ] && { usage; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)     usage; exit 0 ;;
+    -p|--pattern)  [ $# -ge 2 ] || die "$1 needs a value"; PATTERN="$2"; shift 2 ;;
+    -f|--function) [ $# -ge 2 ] || die "$1 needs a value"; FUNCTIONS+=("$2"); shift 2 ;;
+    --prefix)      [ $# -ge 2 ] || die "$1 needs a value"; PREFIX="$2"; shift 2 ;;
+    -s|--since)    [ $# -ge 2 ] || die "$1 needs a value"; SINCE="$2"; shift 2 ;;
+    -n|--limit)    [ $# -ge 2 ] || die "$1 needs a value"; LIMIT="$2"; shift 2 ;;
+    -r|--region)   [ $# -ge 2 ] || die "$1 needs a value"; REGION="$2"; shift 2 ;;
+    -P|--profile)  [ $# -ge 2 ] || die "$1 needs a value"; PROFILE="$2"; shift 2 ;;
+    --raw)         RAW=true; shift ;;
+    --no-meta)     NO_META=true; shift ;;
+    *)             die "Unknown option: $1" ;;
+  esac
+done
+
+# ---------- validate ----------
+command -v aws >/dev/null 2>&1 || die "AWS CLI ('aws') not found in PATH."
+[ -n "$PATTERN" ] || die "Missing pattern. Use -p <pattern>."
+[ ${#FUNCTIONS[@]} -gt 0 ] || [ -n "$PREFIX" ] || die "Specify a function (-f) or a --prefix."
+
+if [[ ! "$SINCE" =~ ^([0-9]+)([mhd])$ ]]; then
+  die "Invalid --since '$SINCE'. Use e.g. 30m, 2h, 1d."
+fi
+NUM="${BASH_REMATCH[1]}"
+UNIT="${BASH_REMATCH[2]}"
+case "$UNIT" in
+  m) SECS=$(( NUM * 60 )) ;;
+  h) SECS=$(( NUM * 3600 )) ;;
+  d) SECS=$(( NUM * 86400 )) ;;
+esac
+
+if [ -n "$LIMIT" ] && [[ ! "$LIMIT" =~ ^[0-9]+$ ]]; then
+  die "--limit must be a number."
+fi
+
+# Portable epoch-ms calculation (no GNU/BSD date differences)
+START_MS=$(( ( $(date +%s) - SECS ) * 1000 ))
+
+# ---------- common aws args ----------
+AWS_ARGS=()
+[ -n "$REGION" ]  && AWS_ARGS+=(--region "$REGION")
+[ -n "$PROFILE" ] && AWS_ARGS+=(--profile "$PROFILE")
+
+# ---------- build filter pattern ----------
+if $RAW; then
+  FILTER="$PATTERN"
+else
+  ESCAPED=${PATTERN//\"/\\\"}      # escape embedded double quotes
+  FILTER="\"${ESCAPED}\""
+fi
+
+# ---------- expand --prefix into function names ----------
+if [ -n "$PREFIX" ]; then
+  GROUPS_FOUND=$(aws logs describe-log-groups ${AWS_ARGS[@]+"${AWS_ARGS[@]}"} \
+    --log-group-name-prefix "/aws/lambda/${PREFIX}" \
+    --query 'logGroups[].logGroupName' --output text)
+  for lg in $GROUPS_FOUND; do
+    FUNCTIONS+=("${lg#/aws/lambda/}")
+  done
+  [ ${#FUNCTIONS[@]} -gt 0 ] || die "No Lambda log groups found with prefix '${PREFIX}'."
+fi
+
+# ---------- run ----------
+HAVE_JQ=false
+command -v jq >/dev/null 2>&1 && HAVE_JQ=true
+
+for fn in "${FUNCTIONS[@]}"; do
+  LOG_GROUP="/aws/lambda/${fn}"
+  echo "=== ${fn} (last ${SINCE}, pattern: ${PATTERN}) ===" >&2
+
+  CMD=(aws logs filter-log-events ${AWS_ARGS[@]+"${AWS_ARGS[@]}"}
+       --log-group-name "$LOG_GROUP"
+       --filter-pattern "$FILTER"
+       --start-time "$START_MS")
+  [ -n "$LIMIT" ] && CMD+=(--max-items "$LIMIT")
+
+  if $HAVE_JQ; then
+    if $NO_META; then
+      JQ_FILTER='.events[]? | "\(.timestamp/1000 | floor | localtime | strftime("%Y-%m-%d %H:%M:%S"))  \(.message | rtrimstr("\n"))"'
+    else
+      JQ_FILTER='.events[]? | "\(.timestamp/1000 | floor | localtime | strftime("%Y-%m-%d %H:%M:%S"))  \($lg)  \(.logStreamName)  \(.message | rtrimstr("\n"))"'
+    fi
+    "${CMD[@]}" --output json \
+      | jq -r --arg lg "$LOG_GROUP" "$JQ_FILTER" \
+      || echo "  (skipped: could not read ${LOG_GROUP})" >&2
+  else
+    if $NO_META; then
+      QUERY='events[].[timestamp,message]'
+    else
+      QUERY="events[].['${LOG_GROUP}',timestamp,logStreamName,message]"
+    fi
+    "${CMD[@]}" --query "$QUERY" --output text \
+      || echo "  (skipped: could not read ${LOG_GROUP})" >&2
+  fi
+done
