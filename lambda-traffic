@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+#
+# lambda-traffic.sh - Show AWS Lambda traffic, errors, throttles and latency
+# using only the AWS CLI (no jq needed). Companion to sqs-traffic.sh.
+#
+# Data source: CloudWatch namespace AWS/Lambda (Invocations, Errors, Throttles,
+# DeadLetterErrors, Duration, ConcurrentExecutions). Metrics lag real time by
+# a minute or two.
+#
+# Usage examples:
+#   ./lambda-traffic.sh -f my-function                    # last 15 min
+#   ./lambda-traffic.sh -f my-function -m 60 -r ap-southeast-3 -p myprofile
+#   ./lambda-traffic.sh -a --prefix prod-                 # all matching functions
+#   ./lambda-traffic.sh -f my-function --alias live       # one alias only
+#   ./lambda-traffic.sh -f my-function -w 60              # refresh every 60s
+#   ./lambda-traffic.sh -f my-function -t 10              # exit 2 if errors > 10
+#   ./lambda-traffic.sh -f my-function --error-rate 5     # exit 2 if error% > 5
+#
+# Long history (daily breakdown, one row per UTC day):
+#   ./lambda-traffic.sh -f my-function -d 30              # last 30 days
+#   ./lambda-traffic.sh -f my-function -d 90 --csv > fn.csv
+#
+# CloudWatch retention: 1-min data 15 days, 5-min data 63 days, 1-hour data
+# 455 days. Daily buckets work for any range up to 455 days with one API call
+# per metric, so --days is the way to look back 1-3 months.
+#
+# Required IAM permissions:
+#   cloudwatch:GetMetricStatistics, lambda:ListFunctions (only with -a)
+
+set -euo pipefail
+
+FUNC=""
+ALL=0
+ALIAS=""
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+PROFILE=""
+MINUTES=15
+DAYS=0
+WATCH=0
+CSV=0
+THRESHOLD=""
+ERR_RATE=""
+PREFIX=""
+
+usage() {
+  cat <<'EOF'
+Usage: lambda-traffic.sh [options]
+
+  -f, --function NAME   Function name (not ARN)
+  -a, --all             All functions in the region (optionally with --prefix)
+      --prefix PREFIX   Only functions whose name starts with PREFIX (with -a)
+      --alias NAME      Only invocations of this alias (e.g. live, prod)
+  -r, --region REGION   AWS region (default: $AWS_REGION / CLI config)
+  -p, --profile NAME    AWS CLI profile
+  -m, --minutes N       Look-back window in minutes (default: 15)
+  -d, --days N          Daily breakdown for the last N days (max 455), e.g. 30/60/90
+  -w, --watch SECONDS   Repeat every N seconds until Ctrl-C
+      --csv             CSV output (good for cron / log shipping)
+  -t, --threshold N     Exit with code 2 if errors in the window > N (short mode)
+      --error-rate PCT  Exit with code 2 if error rate % in the window > PCT
+  -h, --help            Show this help
+
+Output columns
+  Short window mode (default, -m):
+    FUNCTION    Function name (name:alias when --alias is used).
+    INVOKES     Invocations during the window (Invocations, sum). Counts
+                requests that actually ran your code, including ones that
+                failed. Throttled requests are NOT counted here.
+    ERRORS      Invocations that ended in a function error (Errors, sum):
+                exceptions, timeouts, out-of-memory, runtime errors.
+    ERR%        ERRORS / INVOKES * 100.
+    THROTTLES   Requests rejected because no concurrency was available
+                (Throttles, sum). Not included in INVOKES or ERRORS.
+    DLQ_ERR     Async invocations only: times Lambda failed to deliver an event
+                to the function's dead-letter queue (DeadLetterErrors, sum).
+                This is NOT the number of messages in the DLQ.
+    AVG_MS      Average Duration in milliseconds (Duration sum / sample count).
+    P99_MS      99th percentile Duration in ms. If the window has several
+                datapoints, this is the highest per-datapoint p99 (approximate).
+    MAX_MS      Longest single invocation in ms (Duration, maximum).
+    CONC_MAX    Peak concurrent executions (ConcurrentExecutions, maximum).
+    INV/MIN     INVOKES divided by the window length: average rate per minute.
+
+  Daily mode (-d N):
+    DAY         UTC calendar day. The last row is today and is partial.
+    INVOKES, ERRORS, ERR%, THROTTLES, AVG_MS, P99_MS, MAX_MS, CONC_MAX
+                Same meaning as above, computed per day.
+    TOTAL row   Sums for INVOKES/ERRORS/THROTTLES, overall ERR% and a weighted
+                AVG_MS; P99_MS, MAX_MS and CONC_MAX show the highest daily value.
+    Summary     Average invocations per day, busiest day, and the day with the
+                most errors.
+
+  CSV columns:
+    Short window: timestamp_utc,function,window_min,invocations,errors,
+                  error_pct,throttles,dead_letter_errors,avg_ms,p99_ms,
+                  max_ms,concurrent_max
+    Daily (-d):   day,function,invocations,errors,error_pct,throttles,
+                  avg_ms,p99_ms,max_ms,concurrent_max
+
+Notes
+  - CloudWatch only receives Lambda metrics when a value is non-zero, so idle
+    periods simply show 0.
+  - Errors are timestamped when the function was invoked, not when it failed.
+  - Duration excludes cold-start initialisation time and is what you are billed
+    on (rounded to the millisecond).
+  - Throttles and other invocation errors (e.g. permission problems) are
+    counted in neither INVOKES nor ERRORS, so check THROTTLES separately.
+  - CONC_MAX is an aggregate across the function (or alias, with --alias).
+  - For a function's dead-letter queue itself, run sqs-traffic.sh on that queue.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f|--function)    FUNC="$2"; shift 2 ;;
+    -a|--all)         ALL=1; shift ;;
+    --prefix)         PREFIX="$2"; shift 2 ;;
+    --alias)          ALIAS="$2"; shift 2 ;;
+    -r|--region)      REGION="$2"; shift 2 ;;
+    -p|--profile)     PROFILE="$2"; shift 2 ;;
+    -m|--minutes)     MINUTES="$2"; shift 2 ;;
+    -d|--days)        DAYS="$2"; shift 2 ;;
+    -w|--watch)       WATCH="$2"; shift 2 ;;
+    --csv)            CSV=1; shift ;;
+    -t|--threshold)   THRESHOLD="$2"; shift 2 ;;
+    --error-rate)     ERR_RATE="$2"; shift 2 ;;
+    -h|--help)        usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+if [[ -z "$FUNC" && $ALL -eq 0 ]]; then
+  echo "Error: provide -f <function-name> or -a" >&2
+  usage >&2
+  exit 1
+fi
+command -v aws >/dev/null 2>&1 || { echo "Error: aws CLI not found" >&2; exit 1; }
+[[ "$MINUTES" =~ ^[0-9]+$ && "$MINUTES" -gt 0 ]] || { echo "Error: --minutes must be a positive integer" >&2; exit 1; }
+[[ "$DAYS" =~ ^[0-9]+$ && "$DAYS" -le 455 ]] || { echo "Error: --days must be an integer 0-455" >&2; exit 1; }
+[[ "$WATCH" =~ ^[0-9]+$ ]] || { echo "Error: --watch must be a non-negative integer" >&2; exit 1; }
+
+AWS_ARGS=()
+[[ -n "$REGION"  ]] && AWS_ARGS+=(--region "$REGION")
+[[ -n "$PROFILE" ]] && AWS_ARGS+=(--profile "$PROFILE")
+
+# Period for short-window queries: the whole window, capped at one day
+PERIOD=$(( MINUTES * 60 ))
+[[ $PERIOD -gt 86400 ]] && PERIOD=86400
+
+# Portable date helpers (GNU date, falling back to BSD/macOS date)
+iso_ago() {
+  date -u -d "-$1 minutes" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
+    || date -u -v-"$1"M +%Y-%m-%dT%H:%M:%SZ
+}
+iso_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+iso_midnight_ago() {
+  date -u -d "$1 days ago" +%Y-%m-%dT00:00:00Z 2>/dev/null \
+    || date -u -v-"$1"d +%Y-%m-%dT00:00:00Z
+}
+
+# CloudWatch dimensions for the current function (and alias, if given)
+DIMS=()
+LABEL=""
+set_dims() {
+  DIMS=("Name=FunctionName,Value=$1")
+  LABEL="$1"
+  if [[ -n "$ALIAS" ]]; then
+    DIMS+=("Name=Resource,Value=$1:$ALIAS")
+    LABEL="$1:$ALIAS"
+  fi
+}
+
+# Normalise CloudWatch text output to a number (0 when empty / None)
+num0() { awk -v v="$1" 'BEGIN{ if (v=="" || v=="None") v=0; printf "%.0f", v }'; }
+
+# Window helpers (use DIMS)
+cw_sum() {  # metric start end
+  local out
+  out=$(aws cloudwatch get-metric-statistics "${AWS_ARGS[@]}" \
+    --namespace AWS/Lambda --metric-name "$1" --dimensions "${DIMS[@]}" \
+    --start-time "$2" --end-time "$3" --period "$PERIOD" --statistics Sum \
+    --query 'sum(Datapoints[].Sum)' --output text)
+  num0 "$out"
+}
+
+cw_max() {  # metric start end
+  local out
+  out=$(aws cloudwatch get-metric-statistics "${AWS_ARGS[@]}" \
+    --namespace AWS/Lambda --metric-name "$1" --dimensions "${DIMS[@]}" \
+    --start-time "$2" --end-time "$3" --period "$PERIOD" --statistics Maximum \
+    --query 'max(Datapoints[].Maximum)' --output text)
+  num0 "$out"
+}
+
+# Duration: prints "sum samples max" over the window
+cw_duration() {  # start end
+  aws cloudwatch get-metric-statistics "${AWS_ARGS[@]}" \
+    --namespace AWS/Lambda --metric-name Duration --dimensions "${DIMS[@]}" \
+    --start-time "$1" --end-time "$2" --period "$PERIOD" \
+    --statistics Sum SampleCount Maximum \
+    --query '[sum(Datapoints[].Sum),sum(Datapoints[].SampleCount),max(Datapoints[].Maximum)]' \
+    --output text
+}
+
+cw_p99() {  # start end
+  local out
+  out=$(aws cloudwatch get-metric-statistics "${AWS_ARGS[@]}" \
+    --namespace AWS/Lambda --metric-name Duration --dimensions "${DIMS[@]}" \
+    --start-time "$1" --end-time "$2" --period "$PERIOD" \
+    --extended-statistics p99 \
+    --query 'max(Datapoints[].ExtendedStatistics.p99)' --output text)
+  awk -v v="$out" 'BEGIN{ if (v=="" || v=="None") v=0; printf "%.1f", v }'
+}
+
+list_functions() {
+  aws lambda list-functions "${AWS_ARGS[@]}" --query 'Functions[].FunctionName' --output text \
+    | tr '\t' '\n' | sed '/^$/d; /^None$/d' \
+    | awk -v p="$PREFIX" 'p=="" || index($0,p)==1'
+}
+
+HEADER_PRINTED=0
+BREACH=0
+
+report_function() {
+  local fn="$1" start end inv err thr dle conc dsum dcnt dmax avg p99 pct rate
+
+  set_dims "$fn"
+  end=$(iso_now)
+  start=$(iso_ago "$MINUTES")
+
+  inv=$(cw_sum Invocations      "$start" "$end")
+  err=$(cw_sum Errors           "$start" "$end")
+  thr=$(cw_sum Throttles        "$start" "$end")
+  dle=$(cw_sum DeadLetterErrors "$start" "$end")
+  conc=$(cw_max ConcurrentExecutions "$start" "$end")
+  read -r dsum dcnt dmax < <(cw_duration "$start" "$end")
+  p99=$(cw_p99 "$start" "$end")
+
+  avg=$(awk -v s="$dsum" -v c="$dcnt" 'BEGIN{ if (s=="None"||s=="") s=0; if (c=="None"||c==""||c==0) printf "0.0"; else printf "%.1f", s/c }')
+  dmax=$(awk -v v="$dmax" 'BEGIN{ if (v==""||v=="None") v=0; printf "%.1f", v }')
+  pct=$(awk -v e="$err" -v i="$inv" 'BEGIN{ if (i>0) printf "%.2f", e*100/i; else printf "0.00" }')
+  rate=$(awk -v n="$inv" -v m="$MINUTES" 'BEGIN{ printf "%.1f", n/m }')
+
+  if [[ $CSV -eq 1 ]]; then
+    echo "$(iso_now),$LABEL,$MINUTES,$inv,$err,$pct,$thr,$dle,$avg,$p99,$dmax,$conc"
+  else
+    if [[ $HEADER_PRINTED -eq 0 ]]; then
+      printf '%-8s | window=%smin | %s\n' "TIME" "$MINUTES" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+      printf '%-40s %9s %8s %7s %9s %8s %9s %9s %9s %9s %9s\n' \
+        FUNCTION INVOKES ERRORS "ERR%" THROTTLES DLQ_ERR AVG_MS P99_MS MAX_MS CONC_MAX "INV/MIN"
+      HEADER_PRINTED=1
+    fi
+    printf '%-40s %9s %8s %7s %9s %8s %9s %9s %9s %9s %9s\n' \
+      "$LABEL" "$inv" "$err" "$pct" "$thr" "$dle" "$avg" "$p99" "$dmax" "$conc" "$rate"
+  fi
+
+  if [[ -n "$THRESHOLD" && "$err" -gt "$THRESHOLD" ]]; then
+    echo "ALERT: $LABEL errors $err > threshold $THRESHOLD" >&2
+    BREACH=1
+  fi
+  if [[ -n "$ERR_RATE" ]] && awk -v a="$pct" -v b="$ERR_RATE" 'BEGIN{ exit !(a>b) }'; then
+    echo "ALERT: $LABEL error rate ${pct}% > ${ERR_RATE}%" >&2
+    BREACH=1
+  fi
+}
+
+# Daily datapoints for one metric -> lines of "tag YYYY-MM-DD value"
+daily_fetch() {  # tag metric stat start end
+  local tag="$1" metric="$2" stat="$3" start="$4" end="$5" args q
+  if [[ "$stat" == p* ]]; then
+    args=(--extended-statistics "$stat")
+    q="Datapoints[].[Timestamp,ExtendedStatistics.$stat]"
+  else
+    args=(--statistics "$stat")
+    q="Datapoints[].[Timestamp,$stat]"
+  fi
+  aws cloudwatch get-metric-statistics "${AWS_ARGS[@]}" \
+    --namespace AWS/Lambda --metric-name "$metric" --dimensions "${DIMS[@]}" \
+    --start-time "$start" --end-time "$end" --period 86400 "${args[@]}" \
+    --query "$q" --output text \
+    | awk -v t="$tag" 'NF>=2 { printf "%s %s %s\n", t, substr($1,1,10), $2 }'
+}
+
+report_history() {
+  local fn="$1" start end tmp i
+  set_dims "$fn"
+  start=$(iso_midnight_ago "$DAYS")
+  end=$(iso_now)
+  tmp=$(mktemp -d)
+
+  {
+    daily_fetch inv   Invocations            Sum         "$start" "$end"
+    daily_fetch err   Errors                 Sum         "$start" "$end"
+    daily_fetch thr   Throttles              Sum         "$start" "$end"
+    daily_fetch dsum  Duration               Sum         "$start" "$end"
+    daily_fetch dcnt  Duration               SampleCount "$start" "$end"
+    daily_fetch dmax  Duration               Maximum     "$start" "$end"
+    daily_fetch p99   Duration               p99         "$start" "$end"
+    daily_fetch conc  ConcurrentExecutions   Maximum     "$start" "$end"
+  } > "$tmp/all"
+
+  # Full day list so days with no activity still show up
+  for ((i=DAYS; i>=0; i--)); do iso_midnight_ago "$i" | cut -c1-10; done > "$tmp/days"
+
+  awk -v q="$LABEL" -v csv="$CSV" -v all="$tmp/all" '
+    FILENAME==all { v[$1,$2]=$3; next }
+    {
+      day=$1; n++
+      I=v["inv",day]+0;  E=v["err",day]+0;  T=v["thr",day]+0
+      DS=v["dsum",day]+0; DC=v["dcnt",day]+0; DM=v["dmax",day]+0
+      P=v["p99",day]+0;  C=v["conc",day]+0
+      avg = (DC>0) ? DS/DC : 0
+      pct = (I>0) ? E*100/I : 0
+      ti+=I; te+=E; tt+=T; tds+=DS; tdc+=DC
+      if (DM>mx) mx=DM
+      if (P>pmax) pmax=P
+      if (C>cmax) cmax=C
+      if (I>peaki) { peaki=I; peakiday=day }
+      if (E>peake) { peake=E; peakeday=day }
+      if (csv) printf "%s,%s,%d,%d,%.2f,%d,%.1f,%.1f,%.1f,%d\n", day, q, I, E, pct, T, avg, P, DM, C
+      else {
+        if (n==1) {
+          printf "\nFunction: %s  (daily, UTC; last row is partial)\n", q
+          printf "%-12s %11s %9s %7s %10s %9s %9s %9s %9s\n", "DAY", "INVOKES", "ERRORS", "ERR%", "THROTTLES", "AVG_MS", "P99_MS", "MAX_MS", "CONC_MAX"
+        }
+        printf "%-12s %11d %9d %7.2f %10d %9.1f %9.1f %9.1f %9d\n", day, I, E, pct, T, avg, P, DM, C
+      }
+    }
+    END {
+      if (!csv) {
+        tpct = (ti>0) ? te*100/ti : 0
+        tavg = (tdc>0) ? tds/tdc : 0
+        printf "%-12s %11d %9d %7.2f %10d %9.1f %9.1f %9.1f %9d\n", "TOTAL", ti, te, tpct, tt, tavg, pmax, mx, cmax
+        printf "Avg invocations/day: %.0f | Busiest day: %s (%d)\n", ti/n, peakiday, peaki
+        if (peake > 0) printf "Most errors: %d on %s\n", peake, peakeday
+        else printf "No errors recorded in this period\n"
+      }
+    }' "$tmp/all" "$tmp/days"
+
+  rm -rf "$tmp"
+}
+
+run_once() {
+  HEADER_PRINTED=0
+  BREACH=0
+  local fn=report_function
+  [[ $DAYS -gt 0 ]] && fn=report_history
+  if [[ $ALL -eq 1 ]]; then
+    local f found=0
+    while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      found=1
+      "$fn" "$f"
+    done < <(list_functions)
+    [[ $found -eq 0 ]] && echo "No functions found." >&2
+  else
+    "$fn" "$FUNC"
+  fi
+}
+
+if [[ $CSV -eq 1 ]]; then
+  if [[ $DAYS -gt 0 ]]; then
+    echo "day,function,invocations,errors,error_pct,throttles,avg_ms,p99_ms,max_ms,concurrent_max"
+  else
+    echo "# columns: timestamp_utc,function,window_min,invocations,errors,error_pct,throttles,dead_letter_errors,avg_ms,p99_ms,max_ms,concurrent_max" >&2
+  fi
+fi
+
+if [[ $WATCH -gt 0 ]]; then
+  trap 'echo; exit 0' INT
+  while true; do
+    [[ $CSV -eq 0 ]] && clear
+    run_once
+    sleep "$WATCH"
+  done
+else
+  run_once
+  [[ $BREACH -eq 1 ]] && exit 2
+  exit 0
+fi
