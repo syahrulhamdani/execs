@@ -1,0 +1,395 @@
+#!/usr/bin/env bash
+#
+# sqs-traffic.sh - Show AWS SQS traffic (sent/received/deleted) and backlog
+# using only the AWS CLI (no jq needed).
+#
+# Data sources:
+#   - CloudWatch (AWS/SQS)  -> NumberOfMessagesSent / Received / Deleted,
+#                              ApproximateAgeOfOldestMessage (traffic over a window)
+#   - sqs get-queue-attributes -> live backlog (visible / in-flight / delayed)
+#
+# Note: SQS publishes CloudWatch metrics at ~1-5 min granularity, so traffic
+# numbers lag real time by a few minutes. Backlog numbers are near real time
+# (but "approximate" by AWS design).
+#
+# Usage examples:
+#   ./sqs-traffic.sh -q my-queue                     # last 15 min, one-shot
+#   ./sqs-traffic.sh -q my-queue -m 60 -r ap-southeast-3
+#   ./sqs-traffic.sh -a -p myprofile                 # all queues in the region
+#   ./sqs-traffic.sh -q my-queue -w 60               # refresh every 60s
+#   ./sqs-traffic.sh -q my-queue --csv >> traffic.csv
+#   ./sqs-traffic.sh -q my-queue -t 1000             # exit code 2 if backlog > 1000
+#
+# Long history (daily breakdown, one row per UTC day):
+#   ./sqs-traffic.sh -q my-queue -d 30               # last 30 days
+#   ./sqs-traffic.sh -q my-queue -d 90 --csv > q.csv # last ~3 months to CSV
+#   ./sqs-traffic.sh -a --prefix prod- -d 60         # every matching queue
+#
+# CloudWatch retention (why --days uses daily buckets): 1-min data is kept 15
+# days, 5-min data 63 days, 1-hour data 455 days. Daily buckets work for any
+# range up to 455 days with a single API call per metric. Today's row is partial.
+#
+# Required IAM permissions:
+#   sqs:GetQueueUrl, sqs:GetQueueAttributes, sqs:ListQueues,
+#   cloudwatch:GetMetricStatistics
+
+set -euo pipefail
+
+QUEUE=""
+ALL=0
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+PROFILE=""
+MINUTES=15
+DAYS=0
+DLQ_MODE="auto"   # auto | force | off
+WATCH=0
+CSV=0
+THRESHOLD=""
+PREFIX=""
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [options]
+
+  -q, --queue NAME      Queue name (not URL), e.g. my-queue or my-queue.fifo
+  -a, --all             All queues in the region (optionally with --prefix)
+      --prefix PREFIX   Only queues whose name starts with PREFIX (with -a)
+  -r, --region REGION   AWS region (default: \$AWS_REGION / CLI config)
+  -p, --profile NAME    AWS CLI profile
+  -m, --minutes N       Look-back window in minutes (default: 15)
+  -d, --days N          Daily breakdown for the last N days (max 455), e.g. 30/60/90
+  -w, --watch SECONDS   Repeat every N seconds until Ctrl-C
+      --csv             CSV output (good for cron / log shipping)
+  -t, --threshold N     Exit with code 2 if visible backlog > N (for alerting)
+      --dlq             Treat the queue as a dead-letter queue (skip auto-detect)
+      --no-dlq-detect   Never auto-detect DLQs (skips sqs:ListDeadLetterSourceQueues)
+  -h, --help            Show this help
+
+Output columns
+  Short window mode (default, -m):
+    TIME        Local time the report was generated; "window" is the look-back
+                period in minutes used for the traffic columns.
+    QUEUE       Queue name.
+    SENT        Messages sent to the queue during the window
+                (CloudWatch NumberOfMessagesSent, sum). Producer traffic.
+    RECV        Messages returned by ReceiveMessage during the window
+                (NumberOfMessagesReceived, sum). Includes redeliveries of the
+                same message, so it can exceed SENT.
+    DELETED     Messages successfully deleted during the window
+                (NumberOfMessagesDeleted, sum). Messages fully processed.
+    SENT/MIN    SENT divided by the window length: average send rate per minute.
+    VISIBLE     Messages waiting in the queue, available to consumers right now
+                (ApproximateNumberOfMessages). This is the backlog.
+    INFLIGHT    Messages received by a consumer but not yet deleted and still
+                within their visibility timeout
+                (ApproximateNumberOfMessagesNotVisible).
+    DELAYED     Messages not yet available because of a delay queue or
+                per-message delay (ApproximateNumberOfMessagesDelayed).
+    OLDEST(s)   Max age in seconds of the oldest undeleted message during the
+                window (ApproximateAgeOfOldestMessage). Rising = consumers are
+                falling behind.
+
+  Daily mode (-d N):
+    DAY         UTC calendar day. The last row is today and is partial.
+    SENT        Total messages sent that day.
+    RECEIVED    Total messages received that day (includes redeliveries).
+    DELETED     Total messages deleted that day.
+    OLDEST(s)   Highest oldest-message age (seconds) seen that day.
+    VIS_MAX     Highest backlog (ApproximateNumberOfMessagesVisible) seen that day.
+    VIS_AVG     Average backlog during that day.
+    TOTAL row   Sums of SENT/RECEIVED/DELETED; OLDEST(s) and VIS_MAX are the
+                max over the period (VIS_AVG is not totalled).
+    Summary     Average sent per day, day with the highest SENT, and the day
+                with the peak backlog.
+
+  CSV columns:
+    Short window: timestamp_utc,queue,window_min,sent,received,deleted,
+                  visible,in_flight,delayed,oldest_age_s,is_dlq
+    Daily (-d):   day,queue,sent,received,deleted,max_oldest_age_s,
+                  vis_max,vis_avg,is_dlq
+                  (is_dlq is 1 for a dead-letter queue, else 0)
+
+Notes
+  - VISIBLE/INFLIGHT/DELAYED are approximate by AWS design.
+  - Traffic columns come from CloudWatch and lag real time by a few minutes.
+  - RECV > DELETED over time usually means retries, timeouts or failures.
+
+Dead-letter queues (DLQs)
+  A queue that is the target of another queue's redrive policy is auto-detected
+  (needs sqs:ListDeadLetterSourceQueues; use --dlq to force it, or
+  --no-dlq-detect to skip the check). It is tagged [DLQ] and its SENT value is
+  marked with *. If detection fails (missing permission), the queue is treated
+  as a normal queue, so use --dlq in that case.
+  - SENT is unreliable for a DLQ: messages moved there automatically after
+    failed processing are NOT counted by NumberOfMessagesSent (only manual
+    SendMessage calls are). A busy DLQ can show SENT = 0.
+  - Use VISIBLE (live) and VIS_MAX / VIS_AVG (daily) to see failed messages.
+    Anything above 0 normally means processing failures upstream.
+  - OLDEST(s) counts from when a message was moved into the DLQ, not from
+    when it was first sent.
+  - RECV / DELETED show how much was inspected, redriven or purged.
+  - Alerting example: "-t 0" exits with code 2 whenever the DLQ is not empty.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -q|--queue)     QUEUE="$2"; shift 2 ;;
+    -a|--all)       ALL=1; shift ;;
+    --prefix)       PREFIX="$2"; shift 2 ;;
+    -r|--region)    REGION="$2"; shift 2 ;;
+    -p|--profile)   PROFILE="$2"; shift 2 ;;
+    -m|--minutes)   MINUTES="$2"; shift 2 ;;
+    -d|--days)      DAYS="$2"; shift 2 ;;
+    -w|--watch)     WATCH="$2"; shift 2 ;;
+    --csv)          CSV=1; shift ;;
+    -t|--threshold) THRESHOLD="$2"; shift 2 ;;
+    --dlq)          DLQ_MODE="force"; shift ;;
+    --no-dlq-detect) DLQ_MODE="off"; shift ;;
+    -h|--help)      usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+if [[ -z "$QUEUE" && $ALL -eq 0 ]]; then
+  echo "Error: provide -q <queue-name> or -a" >&2
+  usage >&2
+  exit 1
+fi
+command -v aws >/dev/null 2>&1 || { echo "Error: aws CLI not found" >&2; exit 1; }
+[[ "$MINUTES" =~ ^[0-9]+$ && "$MINUTES" -gt 0 ]] || { echo "Error: --minutes must be a positive integer" >&2; exit 1; }
+
+# Common AWS CLI args
+AWS_ARGS=()
+[[ -n "$REGION"  ]] && AWS_ARGS+=(--region "$REGION")
+[[ -n "$PROFILE" ]] && AWS_ARGS+=(--profile "$PROFILE")
+
+# Portable "N minutes ago" in UTC ISO8601 (GNU date, falls back to BSD/macOS date)
+iso_ago() {
+  date -u -d "-$1 minutes" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
+    || date -u -v-"$1"M +%Y-%m-%dT%H:%M:%SZ
+}
+iso_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# Sum of a CloudWatch metric over the window -> integer (0 if no datapoints)
+cw_sum() {
+  local queue="$1" metric="$2" start="$3" end="$4" out
+  out=$(aws cloudwatch get-metric-statistics "${AWS_ARGS[@]}" \
+    --namespace AWS/SQS --metric-name "$metric" \
+    --dimensions "Name=QueueName,Value=$queue" \
+    --start-time "$start" --end-time "$end" \
+    --period 300 --statistics Sum \
+    --query 'sum(Datapoints[].Sum)' --output text)
+  awk -v v="$out" 'BEGIN{ if (v=="" || v=="None") v=0; printf "%.0f", v }'
+}
+
+# Max of a CloudWatch metric over the window -> number (0 if no datapoints)
+cw_max() {
+  local queue="$1" metric="$2" start="$3" end="$4" out
+  out=$(aws cloudwatch get-metric-statistics "${AWS_ARGS[@]}" \
+    --namespace AWS/SQS --metric-name "$metric" \
+    --dimensions "Name=QueueName,Value=$queue" \
+    --start-time "$start" --end-time "$end" \
+    --period 300 --statistics Maximum \
+    --query 'max(Datapoints[].Maximum)' --output text)
+  awk -v v="$out" 'BEGIN{ if (v=="" || v=="None") v=0; printf "%.0f", v }'
+}
+
+# Live backlog: "visible<TAB>in_flight<TAB>delayed"
+backlog() {
+  local queue="$1" url
+  url=$(aws sqs get-queue-url "${AWS_ARGS[@]}" --queue-name "$queue" \
+        --query QueueUrl --output text)
+  aws sqs get-queue-attributes "${AWS_ARGS[@]}" --queue-url "$url" \
+    --attribute-names ApproximateNumberOfMessages \
+                      ApproximateNumberOfMessagesNotVisible \
+                      ApproximateNumberOfMessagesDelayed \
+    --query 'Attributes.[ApproximateNumberOfMessages,ApproximateNumberOfMessagesNotVisible,ApproximateNumberOfMessagesDelayed]' \
+    --output text
+}
+
+# Is this queue the dead-letter queue of at least one other queue?
+# Uses sqs:ListDeadLetterSourceQueues. If that call fails (missing permission,
+# queue deleted) the queue is treated as a normal queue.
+is_dlq() {
+  local queue="$1" url out
+  case "$DLQ_MODE" in
+    force) return 0 ;;
+    off)   return 1 ;;
+  esac
+  url=$(aws sqs get-queue-url "${AWS_ARGS[@]}" --queue-name "$queue" \
+        --query QueueUrl --output text 2>/dev/null) || return 1
+  out=$(aws sqs list-dead-letter-source-queues "${AWS_ARGS[@]}" --queue-url "$url" \
+        --query 'queueUrls[]' --output text 2>/dev/null) || return 1
+  [[ -n "$out" && "$out" != "None" ]]
+}
+
+list_queues() {
+  local args=("${AWS_ARGS[@]}")
+  [[ -n "$PREFIX" ]] && args+=(--queue-name-prefix "$PREFIX")
+  # URLs -> names (last path segment)
+  aws sqs list-queues "${args[@]}" --query 'QueueUrls[]' --output text \
+    | tr '\t' '\n' | sed '/^$/d; /^None$/d; s#.*/##'
+}
+
+[[ "$DAYS" =~ ^[0-9]+$ && "$DAYS" -le 455 ]] || { echo "Error: --days must be an integer 0-455" >&2; exit 1; }
+
+# UTC midnight N days ago (ISO8601)
+iso_midnight_ago() {
+  date -u -d "$1 days ago" +%Y-%m-%dT00:00:00Z 2>/dev/null \
+    || date -u -v-"$1"d +%Y-%m-%dT00:00:00Z
+}
+
+# Daily datapoints for one metric -> lines of "YYYY-MM-DD value"
+daily_fetch() {
+  local queue="$1" metric="$2" stat="$3" start="$4" end="$5"
+  aws cloudwatch get-metric-statistics "${AWS_ARGS[@]}" \
+    --namespace AWS/SQS --metric-name "$metric" \
+    --dimensions "Name=QueueName,Value=$queue" \
+    --start-time "$start" --end-time "$end" \
+    --period 86400 --statistics "$stat" \
+    --query "Datapoints[].[Timestamp,$stat]" --output text \
+    | awk 'NF>=2 { printf "%s %.0f\n", substr($1,1,10), $2 }'
+}
+
+report_history() {
+  local queue="$1" start end tmp i dlq=0
+  start=$(iso_midnight_ago "$DAYS")
+  end=$(iso_now)
+  tmp=$(mktemp -d)
+
+  daily_fetch "$queue" NumberOfMessagesSent          Sum     "$start" "$end" > "$tmp/sent"
+  daily_fetch "$queue" NumberOfMessagesReceived      Sum     "$start" "$end" > "$tmp/recv"
+  daily_fetch "$queue" NumberOfMessagesDeleted       Sum     "$start" "$end" > "$tmp/del"
+  daily_fetch "$queue" ApproximateAgeOfOldestMessage Maximum "$start" "$end" > "$tmp/age"
+  daily_fetch "$queue" ApproximateNumberOfMessagesVisible Maximum "$start" "$end" > "$tmp/vmax"
+  daily_fetch "$queue" ApproximateNumberOfMessagesVisible Average "$start" "$end" > "$tmp/vavg"
+  if is_dlq "$queue"; then dlq=1; DLQ_SEEN=1; fi
+
+  # Full day list so days with zero traffic still show up
+  for ((i=DAYS; i>=0; i--)); do iso_midnight_ago "$i" | cut -c1-10; done > "$tmp/days"
+
+  awk -v q="$queue" -v csv="$CSV" -v dlq="$dlq" \
+      -v f1="$tmp/sent" -v f2="$tmp/recv" -v f3="$tmp/del" -v f4="$tmp/age" \
+      -v f5="$tmp/vmax" -v f6="$tmp/vavg" '
+    FILENAME==f1 { s[$1]=$2; next }
+    FILENAME==f2 { r[$1]=$2; next }
+    FILENAME==f3 { d[$1]=$2; next }
+    FILENAME==f4 { a[$1]=$2; next }
+    FILENAME==f5 { vm[$1]=$2; next }
+    FILENAME==f6 { va[$1]=$2; next }
+    {
+      day=$1; n++
+      S=s[day]+0; R=r[day]+0; D=d[day]+0; A=a[day]+0; VM=vm[day]+0; VA=va[day]+0
+      ts+=S; tr+=R; td+=D
+      if (S>peak) { peak=S; peakday=day }
+      if (A>maxage) maxage=A
+      if (VM>vpeak) { vpeak=VM; vpeakday=day }
+      if (csv) printf "%s,%s,%d,%d,%d,%d,%d,%d,%d\n", day, q, S, R, D, A, VM, VA, dlq
+      else {
+        if (n==1) {
+          printf "\nQueue: %s%s  (daily, UTC; last row is partial)\n", q, (dlq ? " [DLQ]" : "")
+          printf "%-12s %12s %12s %12s %12s %12s %12s\n", "DAY", "SENT", "RECEIVED", "DELETED", "OLDEST(s)", "VIS_MAX", "VIS_AVG"
+        }
+        sd = S; if (dlq) sd = S "*"
+        printf "%-12s %12s %12d %12d %12d %12d %12d\n", day, sd, R, D, A, VM, VA
+      }
+    }
+    END {
+      if (!csv) {
+        sd = ts; if (dlq) sd = ts "*"
+        printf "%-12s %12s %12d %12d %12d %12d %12s\n", "TOTAL", sd, tr, td, maxage, vpeak, "-"
+        if (!dlq) printf "Avg sent/day: %.0f | Peak sent day: %s (%d sent)\n", ts/n, peakday, peak
+        printf "Peak backlog: %d messages visible on %s\n", vpeak, vpeakday
+      }
+    }' "$tmp/sent" "$tmp/recv" "$tmp/del" "$tmp/age" "$tmp/vmax" "$tmp/vavg" "$tmp/days"
+
+  rm -rf "$tmp"
+}
+
+rate_per_min() { awk -v n="$1" -v m="$MINUTES" 'BEGIN{ printf "%.1f", n/m }'; }
+
+HEADER_PRINTED=0
+BREACH=0
+DLQ_SEEN=0
+
+report_queue() {
+  local queue="$1" start end sent recv del age visible inflight delayed dlq=0 label sent_disp
+
+  end=$(iso_now)
+  start=$(iso_ago "$MINUTES")
+
+  sent=$(cw_sum "$queue" NumberOfMessagesSent     "$start" "$end")
+  recv=$(cw_sum "$queue" NumberOfMessagesReceived "$start" "$end")
+  del=$(cw_sum  "$queue" NumberOfMessagesDeleted  "$start" "$end")
+  age=$(cw_max  "$queue" ApproximateAgeOfOldestMessage "$start" "$end")
+  read -r visible inflight delayed < <(backlog "$queue")
+
+  if is_dlq "$queue"; then dlq=1; DLQ_SEEN=1; fi
+  label="$queue"; sent_disp="$sent"
+  if [[ $dlq -eq 1 ]]; then label="$queue [DLQ]"; sent_disp="${sent}*"; fi
+
+  if [[ $CSV -eq 1 ]]; then
+    echo "$(iso_now),$queue,$MINUTES,$sent,$recv,$del,$visible,$inflight,$delayed,$age,$dlq"
+  else
+    if [[ $HEADER_PRINTED -eq 0 ]]; then
+      printf '%-8s | window=%smin | %s\n' "TIME" "$MINUTES" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+      printf '%-40s %9s %9s %9s %9s %9s %9s %9s %9s\n' \
+        QUEUE SENT RECV DELETED "SENT/MIN" "VISIBLE" "INFLIGHT" "DELAYED" "OLDEST(s)"
+      HEADER_PRINTED=1
+    fi
+    printf '%-40s %9s %9s %9s %9s %9s %9s %9s %9s\n' \
+      "$label" "$sent_disp" "$recv" "$del" "$(rate_per_min "$sent")" \
+      "$visible" "$inflight" "$delayed" "$age"
+  fi
+
+  if [[ -n "$THRESHOLD" && "$visible" -gt "$THRESHOLD" ]]; then
+    echo "ALERT: $queue backlog $visible > threshold $THRESHOLD" >&2
+    BREACH=1
+  fi
+}
+
+run_once() {
+  HEADER_PRINTED=0
+  BREACH=0
+  DLQ_SEEN=0
+  local fn=report_queue
+  [[ $DAYS -gt 0 ]] && fn=report_history
+  if [[ $ALL -eq 1 ]]; then
+    local q found=0
+    while IFS= read -r q; do
+      [[ -z "$q" ]] && continue
+      found=1
+      "$fn" "$q"
+    done < <(list_queues)
+    [[ $found -eq 0 ]] && echo "No queues found." >&2
+  else
+    "$fn" "$QUEUE"
+  fi
+  if [[ $DLQ_SEEN -eq 1 && $CSV -eq 0 ]]; then
+    echo
+    echo "* DLQ: messages moved here automatically after failed processing are NOT counted in SENT."
+    echo "  Use VISIBLE (live) / VIS_MAX (daily) to see failed messages. See --help for details."
+  fi
+}
+
+if [[ $CSV -eq 1 ]]; then
+  if [[ $DAYS -gt 0 ]]; then
+    echo "day,queue,sent,received,deleted,max_oldest_age_s,vis_max,vis_avg,is_dlq"
+  else
+    echo "# columns: timestamp_utc,queue,window_min,sent,received,deleted,visible,in_flight,delayed,oldest_age_s,is_dlq" >&2
+  fi
+fi
+
+if [[ $WATCH -gt 0 ]]; then
+  trap 'echo; exit 0' INT
+  while true; do
+    [[ $CSV -eq 0 ]] && clear
+    run_once
+    sleep "$WATCH"
+  done
+else
+  run_once
+  [[ $BREACH -eq 1 ]] && exit 2
+  exit 0
+fi
